@@ -443,6 +443,16 @@ namespace {
         return out;
     }
 
+    // Grants depot license queries for Lua-configured depots during package install
+    // before Steam finishes computing the depot dependency list, avoiding 0-depot installs.
+    HOOK_FUNC(DepotLicenseGate, bool, void* pUser, AppId_t depotId, AppId_t appId) {
+        if (depotId != 0 && LuaConfig::HasDepot(depotId, false)) {
+            LOG_PACKAGE_DEBUG("DepotLicenseGate: granted depot {} for app {}", depotId, appId);
+            return true;
+        }
+        return oDepotLicenseGate(pUser, depotId, appId);
+    }
+
     HOOK_FUNC(CheckAppOwnership, bool, void* pObj, AppId_t appId, AppOwnership* pOwn) {
         const auto origCheckAppOwnership = oCheckAppOwnership;
         if (!origCheckAppOwnership) {
@@ -517,12 +527,14 @@ namespace Hooks_Package {
 
         HOOK_BEGIN();
         INSTALL_HOOK_C(CheckAppOwnership);
+        INSTALL_HOOK_OPTIONAL_C(DepotLicenseGate);
         HOOK_END();
     }
 
     void Uninstall() {
         UNHOOK_BEGIN();
         UNINSTALL_HOOK_C(CheckAppOwnership);
+        UNINSTALL_HOOK_C(DepotLicenseGate);
         UNHOOK_END();
     }
 
