@@ -2,6 +2,7 @@
 #include "Hooks_Decryption.h"
 #include "Hooks_Package.h"
 #include "Utils/SteamMetadata/ManifestClient.h"
+#include "Utils/SteamMetadata/StatsSchemaCache.h"
 #include "Hooks_Misc.h"
 #include "HookMacros.h"
 #include "dllmain.h"
@@ -21,6 +22,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <future>
 #include <limits>
@@ -421,6 +423,9 @@ namespace {
     // ── Hash constants for target_job_name dispatch ─────────────────
     constexpr uint32 HASH_JOB_NotifyRunningApps      = Fnv1aHash("FamilyGroupsClient.NotifyRunningApps#1");
     constexpr uint32 HASH_JOB_GetUserStats           = Fnv1aHash("Player.GetUserStats#1");
+    constexpr uint32 HASH_JOB_GetAchievementsProgress = Fnv1aHash("Player.GetAchievementsProgress#1");
+    constexpr uint32 HASH_JOB_GetGameAchievements    = Fnv1aHash("Player.GetGameAchievements#1");
+    constexpr uint32 HASH_JOB_GetUserAchievements    = Fnv1aHash("Player.GetUserAchievements#1");
     constexpr uint32 HASH_JOB_ClientGetLastPlayedTimes = Fnv1aHash("Player.ClientGetLastPlayedTimes#1");
     constexpr uint32 HASH_JOB_GetManifestRequestCode = Fnv1aHash("ContentServerDirectory.GetManifestRequestCode#1");
 
@@ -867,6 +872,334 @@ namespace Hooks_NetPacket_UserStats {
     }
 
 } // namespace Hooks_NetPacket_UserStats
+
+// ════════════════════════════════════════════════════════════════
+//  Hooks_NetPacket_AchievementsProgress
+//
+//  Handles Player.GetAchievementsProgress#1 batch progress queries using
+//  local StatsSchemaCache totals and CloudRedirect unlock bits when active.
+// ════════════════════════════════════════════════════════════════
+namespace Hooks_NetPacket_AchievementsProgress {
+
+    NoDestructor<std::unordered_map<uint64, std::vector<AppId_t>>> g_JobIdToLuaAppIds;
+    constexpr size_t kMaxJobEntries = 1024;
+
+    bool HandleSend(const UnpackedPacket& pkt, const CMsgProtoBufHeader& hdr)
+    {
+        if (pkt.body.empty()) return false;
+        CPlayer_GetAchievementsProgress_Request req;
+        if (!req.ParseFromArray(pkt.body.data(), static_cast<int>(pkt.body.size()))) {
+            LOG_ACHIEVEMENT_WARN("AchievementsProgress request: failed to ParseFromArray");
+            return false;
+        }
+        LOG_ACHIEVEMENT_DEBUG("AchievementsProgress request: appids={}", req.appids().size());
+
+        std::vector<AppId_t> luaApps;
+        for (uint32 raw : req.appids()) {
+            const AppId_t appId = static_cast<AppId_t>(raw);
+            if (LuaConfig::HasDepot(appId) && !Hooks_Package::HasValidLicense(appId))
+                luaApps.push_back(appId);
+        }
+        if (luaApps.empty() || !hdr.has_jobid_source()) return false;
+
+        if (g_JobIdToLuaAppIds->size() >= kMaxJobEntries)
+            g_JobIdToLuaAppIds->clear();
+        (*g_JobIdToLuaAppIds)[hdr.jobid_source()] = std::move(luaApps);
+        LOG_ACHIEVEMENT_DEBUG("AchievementsProgress request: stored jobid={} ({} lua app(s))",
+                              hdr.jobid_source(), (*g_JobIdToLuaAppIds)[hdr.jobid_source()].size());
+        return false;
+    }
+
+    void HandleRecv(CNetPacket* pPacket,
+                    const UnpackedPacket& pkt,
+                    const CMsgProtoBufHeader& hdrConst)
+    {
+        if (!hdrConst.has_jobid_target()) return;
+        const auto it = g_JobIdToLuaAppIds->find(hdrConst.jobid_target());
+        if (it == g_JobIdToLuaAppIds->end()) return;
+
+        std::vector<AppId_t> luaApps = std::move(it->second);
+        g_JobIdToLuaAppIds->erase(it);
+
+        CPlayer_GetAchievementsProgress_Response resp;
+        if (!pkt.body.empty() && !resp.ParseFromArray(pkt.body.data(), static_cast<int>(pkt.body.size()))) {
+            LOG_ACHIEVEMENT_WARN("AchievementsProgress response: failed to ParseFromArray body");
+            return;
+        }
+
+        const uint32_t now = static_cast<uint32_t>(time(nullptr));
+        bool changed = false;
+
+        for (AppId_t appId : luaApps) {
+            if (!LuaConfig::HasDepot(appId) || Hooks_Package::HasValidLicense(appId)) continue;
+
+            uint32_t total = 0;
+            if (!StatsSchemaCache::GetAchievementTotal(appId, total) || total == 0) {
+                LOG_ACHIEVEMENT_DEBUG("AchievementsProgress response: appId={} has no local schema, skip", appId);
+                continue;
+            }
+
+            uint32_t unlocked = total;
+            if (CloudRedirectHost::IsActive()) {
+                CloudRedirectHost::AchievementBlock blocks[64];
+                const uint32_t n = CloudRedirectHost::GetAchievements(appId, blocks, 64);
+                uint32_t crUnlocked = 0;
+                for (uint32_t i = 0; i < n; i++) {
+                    uint32_t bits = blocks[i].bits;
+                    while (bits) { crUnlocked += bits & 1u; bits >>= 1; }
+                }
+                if (n > 0) {
+                    unlocked = (crUnlocked < total) ? crUnlocked : total;
+                    LOG_ACHIEVEMENT_DEBUG("AchievementsProgress response: appId={} CR unlocked={}/{}",
+                                          appId, crUnlocked, total);
+                }
+            }
+
+            CPlayer_GetAchievementsProgress_Response_AchievementProgress* entry = nullptr;
+            for (auto& p : *resp.mutable_achievement_progress()) {
+                if (p.appid() == appId) { entry = &p; break; }
+            }
+            if (!entry)
+                entry = resp.add_achievement_progress();
+
+            entry->set_appid(appId);
+            entry->set_unlocked(unlocked);
+            entry->set_total(total);
+            entry->set_percentage(static_cast<float>(unlocked) * 100.0f / static_cast<float>(total));
+            entry->set_all_unlocked(unlocked >= total);
+            entry->set_cache_time(now);
+            changed = true;
+            LOG_ACHIEVEMENT_DEBUG("AchievementsProgress response: injected appId={} {}/{}",
+                                  appId, unlocked, total);
+        }
+
+        if (!changed) return;
+
+        CMsgProtoBufHeader hdrMsg = hdrConst;
+        hdrMsg.set_eresult(static_cast<int32_t>(k_EResultOK));
+        if (CommitRecvPacket(pPacket, pkt, &hdrMsg, &resp)) {
+            LOG_ACHIEVEMENT_DEBUG("AchievementsProgress response: patched ({} entries)",
+                                  resp.achievement_progress().size());
+        }
+    }
+
+} // namespace Hooks_NetPacket_AchievementsProgress
+
+// ════════════════════════════════════════════════════════════════
+//  Hooks_NetPacket_UserAchievements
+//
+//  Adapts to Steam's 2026-11 library achievement collection overhaul:
+//   - Player.GetGameAchievements#1 returns definitions (server allows unowned).
+//   - Player.GetUserAchievements#1 returns empty body for unowned apps.
+//  Synthesizes GetUserAchievements responses from cached definitions and local
+//  UserGameStats_<steamid3>_<appid>.bin unlock state (falling back to unlocked
+//  donor progress only when no local archive/schema is present).
+// ════════════════════════════════════════════════════════════════
+namespace Hooks_NetPacket_UserAchievements {
+
+    struct AchDef {
+        uint32_t internal_key = 0;
+        std::string internal_name;
+        uint32_t groupid = 0;
+        int32_t  max_progress_int = 0;
+        float    max_progress_float = 0.0f;
+    };
+
+    struct GroupDef {
+        uint32_t groupid = 0;
+        uint32_t total_achievements = 0;
+    };
+
+    struct GameAchCache {
+        std::vector<AchDef> achievements;
+        std::vector<GroupDef> groups;
+        int32_t  schema_version = 0;
+        uint32_t schema_hash = 0;
+    };
+
+    NoDestructor<std::unordered_map<AppId_t, GameAchCache>> g_GameAchCache;
+    NoDestructor<std::unordered_map<uint64, AppId_t>> g_GameAchJobIds;
+    NoDestructor<std::unordered_map<uint64, AppId_t>> g_UserAchJobIds;
+    constexpr size_t kMaxJobEntries = 256;
+
+    void TrimJobMap(std::unordered_map<uint64, AppId_t>& m) {
+        if (m.size() >= kMaxJobEntries)
+            m.clear();
+    }
+
+    bool HandleSend_GameAchievements(const UnpackedPacket& pkt, const CMsgProtoBufHeader& hdr)
+    {
+        if (pkt.body.empty()) return false;
+        CPlayer_GetGameAchievements_Request req;
+        if (!req.ParseFromArray(pkt.body.data(), static_cast<int>(pkt.body.size()))) {
+            LOG_ACHIEVEMENT_WARN("GetGameAchievements request: failed to ParseFromArray");
+            return false;
+        }
+        if (!req.has_appid()) return false;
+        const AppId_t appId = req.appid();
+        if (!LuaConfig::HasDepot(appId) || Hooks_Package::HasValidLicense(appId))
+            return false;
+        if (req.hash_only() || !hdr.has_jobid_source())
+            return false;
+
+        TrimJobMap(*g_GameAchJobIds);
+        (*g_GameAchJobIds)[hdr.jobid_source()] = appId;
+        LOG_ACHIEVEMENT_DEBUG("GetGameAchievements request: stored jobid={} -> appid={}",
+                              hdr.jobid_source(), appId);
+        return false;
+    }
+
+    bool HandleSend_GetUserAchievements(const UnpackedPacket& pkt, const CMsgProtoBufHeader& hdr)
+    {
+        if (pkt.body.empty()) return false;
+        CPlayer_GetUserAchievements_Request req;
+        if (!req.ParseFromArray(pkt.body.data(), static_cast<int>(pkt.body.size()))) {
+            LOG_ACHIEVEMENT_WARN("GetUserAchievements request: failed to ParseFromArray");
+            return false;
+        }
+        if (!req.has_appid()) return false;
+        const AppId_t appId = req.appid();
+        if (!LuaConfig::HasDepot(appId) || Hooks_Package::HasValidLicense(appId))
+            return false;
+        if (!hdr.has_jobid_source())
+            return false;
+
+        TrimJobMap(*g_UserAchJobIds);
+        (*g_UserAchJobIds)[hdr.jobid_source()] = appId;
+        LOG_ACHIEVEMENT_DEBUG("GetUserAchievements request: stored jobid={} -> appid={}",
+                              hdr.jobid_source(), appId);
+        return false;
+    }
+
+    void HandleRecv_GameAchievements(const UnpackedPacket& pkt, const CMsgProtoBufHeader& hdrConst)
+    {
+        if (!hdrConst.has_jobid_target()) return;
+        const auto it = g_GameAchJobIds->find(hdrConst.jobid_target());
+        if (it == g_GameAchJobIds->end()) return;
+
+        const AppId_t appId = it->second;
+        g_GameAchJobIds->erase(it);
+
+        if (pkt.body.empty()) return;
+        CPlayer_GetGameAchievements_Response resp;
+        if (!resp.ParseFromArray(pkt.body.data(), static_cast<int>(pkt.body.size()))) {
+            LOG_ACHIEVEMENT_WARN("GetGameAchievements response: failed to ParseFromArray");
+            return;
+        }
+
+        GameAchCache cache;
+        cache.schema_version = resp.has_schema_version() ? resp.schema_version() : 0;
+        cache.schema_hash = resp.has_schema_hash() ? resp.schema_hash() : 0;
+        cache.achievements.reserve(resp.achievements().size());
+        for (const auto& a : resp.achievements()) {
+            AchDef def;
+            def.internal_key = a.internal_key();
+            def.internal_name = a.internal_name();
+            def.groupid = a.groupid();
+            def.max_progress_int = a.max_progress_int();
+            def.max_progress_float = a.max_progress_float();
+            cache.achievements.push_back(std::move(def));
+        }
+        for (const auto& g : resp.groups()) {
+            GroupDef gd;
+            gd.groupid = g.groupid();
+            gd.total_achievements = g.total_achievements();
+            cache.groups.push_back(gd);
+        }
+
+        (*g_GameAchCache)[appId] = std::move(cache);
+        LOG_ACHIEVEMENT_DEBUG("GetGameAchievements response: cached appId={} ach={} groups={} schemaHash={:#x}",
+                              appId, (*g_GameAchCache)[appId].achievements.size(),
+                              (*g_GameAchCache)[appId].groups.size(),
+                              (*g_GameAchCache)[appId].schema_hash);
+    }
+
+    void HandleRecv_GetUserAchievements(CNetPacket* pPacket,
+                                        const UnpackedPacket& pkt,
+                                        const CMsgProtoBufHeader& hdrConst)
+    {
+        if (!hdrConst.has_jobid_target()) return;
+        const auto it = g_UserAchJobIds->find(hdrConst.jobid_target());
+        if (it == g_UserAchJobIds->end()) return;
+
+        const AppId_t appId = it->second;
+        g_UserAchJobIds->erase(it);
+
+        if (!LuaConfig::HasDepot(appId) || Hooks_Package::HasValidLicense(appId))
+            return;
+
+        const auto cacheIt = g_GameAchCache->find(appId);
+        if (cacheIt == g_GameAchCache->end() || cacheIt->second.achievements.empty()) {
+            LOG_ACHIEVEMENT_DEBUG("GetUserAchievements response: appId={} no cached definitions, skip", appId);
+            return;
+        }
+        const GameAchCache& cache = cacheIt->second;
+
+        std::unordered_map<std::string, StatsSchemaCache::RealUnlock> realState;
+        const bool haveRealState = StatsSchemaCache::GetRealUnlockState(
+            appId,
+            hdrConst.has_steamid()
+                ? static_cast<uint32_t>(hdrConst.steamid() & 0xFFFFFFFFu)
+                : 0,
+            realState);
+        LOG_ACHIEVEMENT_DEBUG("GetUserAchievements response: appId={} realState={} ({} entries)",
+                              appId, haveRealState ? "yes" : "no", realState.size());
+
+        CPlayer_GetUserAchievements_Response resp;
+        const uint32_t now = static_cast<uint32_t>(time(nullptr));
+        std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> groupDone;
+        for (const auto& def : cache.achievements) {
+            auto* entry = resp.add_achievements();
+            entry->set_internal_key(def.internal_key);
+
+            bool unlocked = true;
+            uint32_t unlockTime = now;
+            if (haveRealState) {
+                const auto stateIt = realState.find(def.internal_name);
+                if (stateIt != realState.end()) {
+                    unlocked = stateIt->second.unlocked;
+                    unlockTime = stateIt->second.unlock_time;
+                }
+            }
+            entry->set_unlocked(unlocked);
+            entry->set_unlock_time(unlockTime);
+            if (unlocked) {
+                if (def.max_progress_int > 0)
+                    entry->set_progress_int(def.max_progress_int);
+                if (def.max_progress_float > 0.0f)
+                    entry->set_progress_float(def.max_progress_float);
+                auto& done = groupDone[def.groupid];
+                done.first += 1;
+                if (unlockTime > done.second)
+                    done.second = unlockTime;
+            } else {
+                entry->set_progress_int(0);
+                entry->set_progress_float(0.0f);
+            }
+        }
+        resp.set_schema_version(cache.schema_version);
+        resp.set_schema_hash(cache.schema_hash);
+        for (const auto& gd : cache.groups) {
+            auto* g = resp.add_groups();
+            g->set_groupid(gd.groupid);
+            g->set_is_achievable(true);
+            const auto done = groupDone.find(gd.groupid);
+            const uint32_t completed = (done != groupDone.end()) ? done->second.first : 0;
+            const uint32_t lastTime = (done != groupDone.end()) ? done->second.second : 0;
+            g->set_completed_achievements(completed);
+            g->set_is_completed(gd.total_achievements > 0 && completed >= gd.total_achievements);
+            g->set_time_completed(g->is_completed() ? lastTime : 0);
+        }
+
+        CMsgProtoBufHeader hdrMsg = hdrConst;
+        hdrMsg.set_eresult(static_cast<int32_t>(k_EResultOK));
+        if (CommitRecvPacket(pPacket, pkt, &hdrMsg, &resp)) {
+            LOG_ACHIEVEMENT_DEBUG("GetUserAchievements response: injected appId={} achievements={} groups={}",
+                                  appId, resp.achievements().size(), resp.groups().size());
+        }
+    }
+
+} // namespace Hooks_NetPacket_UserAchievements
 
 // ════════════════════════════════════════════════════════════════
 //  Hooks_NetPacket_Playtime
@@ -2534,12 +2867,28 @@ namespace {
         case HASH_JOB_GetUserStats:
             return Hooks_NetPacket_UserStats::HandleSend_GetUserStats(pkt, hdr, outFrame);
 
+        case HASH_JOB_GetAchievementsProgress:
+            return Hooks_NetPacket_AchievementsProgress::HandleSend(pkt, hdr);
+
+        case HASH_JOB_GetGameAchievements:
+            return Hooks_NetPacket_UserAchievements::HandleSend_GameAchievements(pkt, hdr);
+
+        case HASH_JOB_GetUserAchievements:
+            return Hooks_NetPacket_UserAchievements::HandleSend_GetUserAchievements(pkt, hdr);
+
         case HASH_JOB_GetManifestRequestCode:
             return Hooks_NetPacket_Manifest::HandleSend(pkt.body, hdr);
 
         default:
-            return false;
+            break;
         }
+        if (jobView.find("GetAchievementsProgress") != std::string_view::npos)
+            return Hooks_NetPacket_AchievementsProgress::HandleSend(pkt, hdr);
+        if (jobView.find("GetGameAchievements") != std::string_view::npos)
+            return Hooks_NetPacket_UserAchievements::HandleSend_GameAchievements(pkt, hdr);
+        if (jobView.find("GetUserAchievements") != std::string_view::npos)
+            return Hooks_NetPacket_UserAchievements::HandleSend_GetUserAchievements(pkt, hdr);
+        return false;
     }
 
     void SendJob(const UnpackedPacket& pkt,
@@ -2650,6 +2999,18 @@ namespace {
             Hooks_NetPacket_UserStats::HandleRecv_GetUserStatsResponse(pPacket, pkt, hdr);
             return;
 
+        case HASH_JOB_GetAchievementsProgress:
+            Hooks_NetPacket_AchievementsProgress::HandleRecv(pPacket, pkt, hdr);
+            return;
+
+        case HASH_JOB_GetGameAchievements:
+            Hooks_NetPacket_UserAchievements::HandleRecv_GameAchievements(pkt, hdr);
+            return;
+
+        case HASH_JOB_GetUserAchievements:
+            Hooks_NetPacket_UserAchievements::HandleRecv_GetUserAchievements(pPacket, pkt, hdr);
+            return;
+
         case HASH_JOB_ClientGetLastPlayedTimes:
             Hooks_NetPacket_Playtime::HandleRecv_ClientGetLastPlayedTimesResponse(pPacket, pkt);
             return;
@@ -2660,6 +3021,18 @@ namespace {
 
         default:
             break;
+        }
+        if (jobView.find("GetAchievementsProgress") != std::string_view::npos) {
+            Hooks_NetPacket_AchievementsProgress::HandleRecv(pPacket, pkt, hdr);
+            return;
+        }
+        if (jobView.find("GetGameAchievements") != std::string_view::npos) {
+            Hooks_NetPacket_UserAchievements::HandleRecv_GameAchievements(pkt, hdr);
+            return;
+        }
+        if (jobView.find("GetUserAchievements") != std::string_view::npos) {
+            Hooks_NetPacket_UserAchievements::HandleRecv_GetUserAchievements(pPacket, pkt, hdr);
+            return;
         }
     }
 
