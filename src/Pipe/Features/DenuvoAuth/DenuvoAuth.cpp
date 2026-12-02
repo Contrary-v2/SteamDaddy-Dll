@@ -7,6 +7,7 @@
 
 #include "Pipe/Features/DenuvoAuth/ProtectionScan.h"
 #include "Pipe/Features/DenuvoAuth/DenuvoSync.h"
+#include "Hook/Hooks_Decryption.h"
 #include "Hook/Hooks_Package.h"
 #include "Utils/Logging/Log.h"
 #include "Utils/Config/LuaConfig.h"
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <format>
 #include <mutex>
 #include <optional>
@@ -273,6 +275,39 @@ namespace {
             LOG_PIPE_WARN("DenuvoAuth: failed to persist end-authorization SteamID auth_appid={} steamid={}",
                           authorizedAppId, *steamId);
         }
+
+        // Persist the complete authorization bundle (ownership ticket, encrypted ticket,
+        // and the SteamID extracted directly from that ticket) so all three artifacts
+        // originate from the same account session on subsequent account switches.
+        void PersistAuthorization(AppId_t appId) const {
+            if (appId == k_uAppIdInvalid) {
+                LOG_PIPE_WARN("DenuvoAuth: persist skipped without auth app");
+                return;
+            }
+
+            const std::vector<uint8_t> appTicket = Hooks_Decryption::GetCacheAppOwnershipTicket(appId);
+            const std::vector<uint8_t> eTicket = AppTicket::GetEncryptedTicketFromCredentialStore(appId);
+
+            if (appTicket.size() >= AppTicket::kAppTicketSteamIdOffset + sizeof(uint64_t)) {
+                uint64_t steamId = 0;
+                std::memcpy(&steamId, appTicket.data() + AppTicket::kAppTicketSteamIdOffset, sizeof(steamId));
+                if (steamId != 0) {
+                    const bool appOk = AppTicket::WriteAppOwnershipTicket(appId, appTicket);
+                    const bool idOk = AppTicket::WriteSteamID(appId, steamId);
+                    const bool eOk = !eTicket.empty() && AppTicket::WriteEncryptedTicket(appId, eTicket);
+                    LOG_PIPE_INFO("DenuvoAuth: persisted authorization bundle appid={} steamid={} appticket={}({}) eticket={}({})",
+                                  appId, steamId, appTicket.size(), appOk, eTicket.size(), eOk);
+                    if (!appOk || !idOk || !eOk) {
+                        LOG_PIPE_WARN("DenuvoAuth: authorization bundle incomplete appid={} app={} id={} e={}",
+                                      appId, appOk, idOk, eOk);
+                    }
+                    return;
+                }
+            }
+
+            // Fallback if ConfigStore has not cached the ownership ticket yet.
+            WriteSteamIdOnEndAuthorization();
+        }
     };
 
     std::mutex g_authMutex;
@@ -359,8 +394,9 @@ namespace {
         if (!auth.denuvo || !auth.startupArmed) return;
         if (auth.CurrentStage(std::chrono::steady_clock::now()) != Stage::EndAuthorization) return;
         auth.steamIdPersisted = true;
-        if (Hooks_Package::HasValidLicense(auth.authorizedAppId)) {
-            auth.WriteSteamIdOnEndAuthorization();
+        if (Hooks_Package::HasValidLicense(auth.authorizedAppId) &&
+            LuaConfig::HasDepot(auth.authorizedAppId, false)) {
+            auth.PersistAuthorization(auth.authorizedAppId);
         }
     }
 

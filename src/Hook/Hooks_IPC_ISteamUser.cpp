@@ -60,6 +60,9 @@ namespace {
         if (appId == 0 && pipe) {
             appId = PipeManager::DenuvoAuth::GetAuthorizedAppId(pipe);
         }
+        if (appId == 0 && !PipeManager::IsToolPipe(pipe, 0)) {
+            appId = Hooks_Misc::ResolveAppId();
+        }
         return appId;
     }
 
@@ -276,29 +279,56 @@ namespace {
                       appId, hAsyncCall, haveFresh);
     }
 
+    // Extracts Steam's native encrypted app ticket from pWrite in a single pass.
+    // Returns empty if Steam did not return a valid ticket.
+    std::vector<uint8_t> TakeNativeEncryptedTicket(CUtlBuffer* pWrite)
+    {
+        if (!pWrite) return {};
+        GetEncryptedAppTicketResp native{pWrite};
+        if (!native.ok() || !native.returnValue()) return {};
+
+        const uint32_t size = native.pcbTicket();
+        if (size == 0 || size > 4096) return {};
+
+        const std::span<const uint8> raw = native.pTicket();
+        if (raw.size() < size) return {};
+
+        return std::vector<uint8_t>(raw.data(), raw.data() + size);
+    }
+
     // [Post-Handler]: IClientUser::GetEncryptedAppTicket
     void HandlerPost_IClientUser_GetEncryptedAppTicket(CPipeClient* pipe, CUtlBuffer* pRead, CUtlBuffer* pWrite)
     {
         const AppId_t appId = ResolvePipeOrOnlineFixAppId(pipe);
         if (appId == 0 || !LuaConfig::HasDepot(appId, false)) return;
 
+        // 1. If Steam client returned a genuine encrypted ticket, keep it untouched
+        // and mirror it into the credential store for offline/account-switch reuse.
+        const std::vector<uint8_t> native = TakeNativeEncryptedTicket(pWrite);
+        if (!native.empty()) {
+            const bool isTool = PipeManager::IsToolPipe(pipe, appId);
+            if (!isTool) {
+                if (AppTicket::WriteEncryptedTicket(appId, native)) {
+                    LOG_IPC_INFO("GetEncryptedAppTicket: AppId={} stored native eticket ({} bytes)",
+                                 appId, native.size());
+                }
+                PipeManager::DenuvoAuth::OnEncryptedTicketDelivered(pipe, appId);
+                PipeManager::DenuvoAuth::ObserveWindowClose(pipe);
+            }
+            if (Hooks_Package::HasValidLicense(appId) && !LuaConfig::IsDAuth2(appId)) {
+                std::lock_guard<std::mutex> lock(g_freshEticketMutex);
+                g_freshEticket->erase(appId);
+            }
+            LOG_IPC_DEBUG("GetEncryptedAppTicket: AppId={} native ticket present, keeping live response", appId);
+            return;
+        }
+
         // Genuinely owned and family shared apps: Steam natively handles genuine tickets.
         if (Hooks_Package::HasValidLicense(appId) && !LuaConfig::IsDAuth2(appId)) {
             std::lock_guard<std::mutex> lock(g_freshEticketMutex);
             g_freshEticket->erase(appId);
+            PipeManager::DenuvoAuth::ObserveWindowClose(pipe);
             return;
-        }
-
-        // 1. If Steam client returned a genuine encrypted ticket, pass through cleanly:
-        GetEncryptedAppTicketResp existingResp{pWrite};
-        if (existingResp.ok() && existingResp.returnValue()) {
-            auto ticketSpan = existingResp.pTicket();
-            if (!ticketSpan.empty() || existingResp.pcbTicket() > 0) {
-                if (!PipeManager::IsToolPipe(pipe, appId)) {
-                    PipeManager::DenuvoAuth::OnEncryptedTicketDelivered(pipe, appId);
-                }
-                return;
-            }
         }
 
         // 2. Fallback to cached or freshly minted tickets (offline / unowned accounts)

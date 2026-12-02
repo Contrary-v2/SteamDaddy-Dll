@@ -58,6 +58,10 @@ namespace {
     CAPTURE_THIS_FUNC(GetAppIDForCurrentPipe, AppId_t,      g_steamEngine,    void*);
     CAPTURE_THIS_FUNC(GetAppDataFromAppInfo,  int64,        g_pCAppInfoCache, void*, AppId_t, const char*, uint8*, int32);
 
+    // Most recently launched non-companion game AppID (fallback when packed
+    // Denuvo executables request tickets before steamclient binds the pipe).
+    std::atomic<AppId_t> g_launchedAppId{0};
+
     // Assumes one game at a time.  Set by SpawnProcess VEH when -onlinefix
     // is detected; cleared when a non-onlinefix game launches.
     std::atomic<AppId_t> g_OnlineFixRealAppId{0};
@@ -103,6 +107,10 @@ namespace {
 
         PipeManager::DenuvoAuth::OnSpawnProcess(appId, pExePath, cmdLine);
         LuaConfig::PrewarmStatSteamId(appId);
+
+        if (appId != 0 && !IsCompanionSpawn(appId, pExePath, cmdLine)) {
+            g_launchedAppId.store(appId, std::memory_order_release);
+        }
 
         if (cmdLine && PipeManager::DenuvoAuth::HasCmdLineArg(cmdLine, "-onlinefix"))
         {
@@ -203,6 +211,7 @@ namespace {
 namespace Hooks_Misc {
     void Install() {
         RESOLVE_C(CUtlBufferEnsureCapacity);
+        g_launchedAppId.store(0, std::memory_order_release);
 
         ARM_CAPTURE_C(GetAppIDForCurrentPipe);
         ARM_CAPTURE_C(GetAppDataFromAppInfo);
@@ -226,6 +235,7 @@ namespace Hooks_Misc {
         UNHOOK_END();
 
         ResetOnlineFixState();
+        g_launchedAppId.store(0, std::memory_order_release);
         {
             std::scoped_lock lock(g_GameNameMutex);
             g_GameNameCache->clear();
@@ -259,7 +269,9 @@ namespace Hooks_Misc {
     AppId_t ResolveAppId() {
         const AppId_t pipeAppId = ResolvePipeAppId();
         if (pipeAppId != 0) return pipeAppId;
-        return g_OnlineFixRealAppId.load(std::memory_order_acquire);
+        const AppId_t onlineFixId = g_OnlineFixRealAppId.load(std::memory_order_acquire);
+        if (onlineFixId != 0) return onlineFixId;
+        return g_launchedAppId.load(std::memory_order_acquire);
     }
 
     void ResetOnlineFixState() {
