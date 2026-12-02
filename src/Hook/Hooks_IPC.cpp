@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <new>
 #include <utility>
 #include <vector>
@@ -72,10 +73,20 @@ namespace {
     };
     NoDestructor<std::vector<ResolvedHandler>> g_Handlers;
 
+    // SteamStub-wrapped launchers embed a legacy IPC method hash for
+    // GetAppOwnershipTicketExtendedData; map it to the current handler so
+    // ticket requests from older stubs do not fall through and exit with 54.
+    uint32 g_legacyTicketHash = 0;
+    size_t g_legacyTicketIndex = static_cast<size_t>(-1);
+
     static const ResolvedHandler* FindHandler(EIPCInterface iface, uint32 funcHash) {
         const uint64_t targetKey = (static_cast<uint64_t>(iface) << 32) | funcHash;
         for (const auto& e : *g_Handlers) {
             if (e.key == targetKey) return &e;
+        }
+        if (funcHash == g_legacyTicketHash && g_legacyTicketIndex < g_Handlers->size()) {
+            const ResolvedHandler& e = (*g_Handlers)[g_legacyTicketIndex];
+            if ((e.key >> 32) == static_cast<uint64_t>(iface)) return &e;
         }
         return nullptr;
     }
@@ -203,6 +214,8 @@ namespace Hooks_IPC {
     }
 
     void Uninstall() {
+        g_legacyTicketHash = 0;
+        g_legacyTicketIndex = static_cast<size_t>(-1);
         UNHOOK_BEGIN();
         UNINSTALL_HOOK_C(IPCProcessMessage);
         UNHOOK_END();
@@ -217,12 +230,22 @@ namespace Hooks_IPC {
             }
             const uint64_t key = (static_cast<uint64_t>(m->interfaceID) << 32) | m->funcHash;
             auto it = std::ranges::find_if(*g_Handlers, [key](const ResolvedHandler& h) { return h.key == key; });
+            size_t handlerIndex = 0;
             if (it != g_Handlers->end()) {
                 *it = ResolvedHandler(e, *m);
+                handlerIndex = static_cast<size_t>(std::distance(g_Handlers->begin(), it));
                 LOG_IPC_DEBUG("Hooks_IPC: updated {}", it->DebugString());
             } else {
                 auto& handler = g_Handlers->emplace_back(e, *m);
+                handlerIndex = g_Handlers->size() - 1;
                 LOG_IPC_DEBUG("Hooks_IPC: resolved {}", handler.DebugString());
+            }
+
+            if (m->interfaceID == EIPCInterface::IClientUser &&
+                e.methodName && std::strcmp(e.methodName, "GetAppOwnershipTicketExtendedData") == 0) {
+                g_legacyTicketHash = 0xC7E71244;
+                g_legacyTicketIndex = handlerIndex;
+                LOG_IPC_INFO("Hooks_IPC: legacy ticket hash 0x{:08X} also accepted", g_legacyTicketHash);
             }
         }
     }

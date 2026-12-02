@@ -1,5 +1,6 @@
 #include "Hooks_Decryption.h"
 #include "HookMacros.h"
+#include "Hooks_Package.h"
 #include "Steam/Enums.h"
 #include "Utils/Config/LuaConfig.h"
 #include "Utils/Logging/Log.h"
@@ -61,6 +62,67 @@ namespace {
         std::string_view name(KeyName);
         LOG_DECRYPTIONKEY_DEBUG("ConfigStore::GetBinary called for pObject={}, eConfigStore={}, KeyName='{}'", 
                                     pObject, static_cast<uint32>(eConfigStore), name);
+
+        // Local ownership ticket reads (used by SteamStub DRM and ticket cross-checks).
+        constexpr std::string_view kAppTicketPrefix = "apptickets\\";
+        if (name.starts_with(kAppTicketPrefix)) {
+            const int32 got = origGetBinary(pObject, eConfigStore, KeyName, Key, KeySize);
+
+            AppId_t ticketAppId = 0;
+            const std::string_view idPart = name.substr(kAppTicketPrefix.size());
+            auto [ptr, ec] = std::from_chars(idPart.data(), idPart.data() + idPart.size(), ticketAppId);
+            if (ec != std::errc{} || ptr != idPart.data() + idPart.size() || ticketAppId == 0) {
+                return got;
+            }
+
+            if (got > 0 && Key && static_cast<uint32>(got) <= KeySize) {
+                HarvestAppticket(name, Key, static_cast<size_t>(got));
+
+                if (static_cast<size_t>(got) >= AppTicket::kAppTicketSteamIdOffset + sizeof(uint64_t)) {
+                    uint64_t loggedSid = 0;
+                    std::memcpy(&loggedSid, Key + AppTicket::kAppTicketSteamIdOffset, sizeof(loggedSid));
+                    LOG_DECRYPTIONKEY_INFO("ConfigStore appticket '{}': ret={} sid={} (account {})",
+                                           name, got, loggedSid,
+                                           static_cast<uint32_t>(loggedSid & 0xFFFFFFFFull));
+
+                    // For non-owned / -dauth2 apps, align the cached ConfigStore ticket SteamID
+                    // with the active spoof identity so account-switched Denuvo checks pass.
+                    if (LuaConfig::HasDepot(ticketAppId, false) &&
+                        (!Hooks_Package::HasValidLicense(ticketAppId) || LuaConfig::IsDAuth2(ticketAppId))) {
+                        const uint64_t wantedSid = AppTicket::GetSpoofSteamID(ticketAppId);
+                        if (loggedSid != 0 && wantedSid != 0 && loggedSid != wantedSid) {
+                            std::memcpy(Key + AppTicket::kAppTicketSteamIdOffset, &wantedSid, sizeof(wantedSid));
+                            LOG_DECRYPTIONKEY_INFO("ConfigStore appticket '{}': rewritten sid {} -> {}",
+                                                   name, loggedSid, wantedSid);
+                        }
+                    }
+                } else {
+                    LOG_DECRYPTIONKEY_DEBUG("ConfigStore appticket '{}': ret={}", name, got);
+                }
+                return got;
+            }
+
+            LOG_DECRYPTIONKEY_DEBUG("ConfigStore appticket '{}': ret={}", name, got);
+
+            if (got <= 0 && Key && KeySize != 0 &&
+                LuaConfig::HasDepot(ticketAppId, false) &&
+                (!Hooks_Package::HasValidLicense(ticketAppId) || LuaConfig::IsDAuth2(ticketAppId))) {
+                AppTicket::AppOwnershipTicket forged{};
+                if (AppTicket::GetAppOwnershipTicket(ticketAppId, forged, AppTicket::AppTicketSource::ForgeOnly) &&
+                    !forged.data.empty() && forged.data.size() <= KeySize) {
+                    if (forged.data.size() > AppTicket::kAppTicketAppIdOffset + sizeof(AppId_t)) {
+                        std::memcpy(forged.data.data() + AppTicket::kAppTicketAppIdOffset,
+                                    &ticketAppId, sizeof(AppId_t));
+                    }
+                    std::memcpy(Key, forged.data.data(), forged.data.size());
+                    LOG_DECRYPTIONKEY_DEBUG("ConfigStore appticket '{}': provided forged ticket ({} bytes)",
+                                            name, forged.data.size());
+                    return static_cast<int32>(forged.data.size());
+                }
+                LOG_DECRYPTIONKEY_WARN("ConfigStore appticket '{}': no donor ticket available to forge", name);
+            }
+            return got;
+        }
 
         // Expected shape: ".../<DepotId>\DecryptionKey" or ".../<DepotId>/DecryptionKey"
         constexpr std::string_view kDecryptionKeySuffix = "DecryptionKey";
