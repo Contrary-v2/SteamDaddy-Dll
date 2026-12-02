@@ -7,9 +7,12 @@ endif()
 include(FetchCache)
 include(FetchContent)
 
+# Primary lua.org occasionally returns 5xx in fresh environments; fall back to
+# the official PUC-Rio mirror which uses the identical tarball layout (src/).
 FetchContent_Declare(
     lua
     URL https://www.lua.org/ftp/lua-5.5.0.tar.gz
+        https://www.tecgraf.puc-rio.br/lua/ftp/lua-5.5.0.tar.gz
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     TLS_VERIFY OFF
 )
