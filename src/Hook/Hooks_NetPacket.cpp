@@ -3,6 +3,7 @@
 #include "Hooks_Package.h"
 #include "Utils/SteamMetadata/ManifestClient.h"
 #include "Utils/SteamMetadata/StatsSchemaCache.h"
+#include "Utils/Config/Config.h"
 #include "Hooks_Misc.h"
 #include "HookMacros.h"
 #include "dllmain.h"
@@ -1397,8 +1398,9 @@ namespace Hooks_NetPacket_FamilySharing {
                            msg.has_seconds_left() ? msg.seconds_left() : -1, detail);
     }
 
-    // Log FamilyGroupsClient.NotifyRunningApps RPC notifications without wiping running_apps
-    // so client state matches Steam server state, avoiding 'logged in elsewhere' kicks.
+    // Log FamilyGroupsClient.NotifyRunningApps RPC notifications, and when
+    // [family_share] filtering is active, clear lock/playing_members for
+    // configured AppIDs so concurrent local play is not interrupted.
     void LogRunningApps(const uint8* pBody, uint32 cbBody)
     {
         if (!pBody || cbBody == 0) return;
@@ -1406,6 +1408,78 @@ namespace Hooks_NetPacket_FamilySharing {
         if (!notify.ParseFromArray(pBody, static_cast<int>(cbBody))) return;
         LOG_NETPACKET_DEBUG("FamilySharing: NotifyRunningApps (family_groupid {}, {} running apps)",
                             notify.family_groupid(), notify.running_apps_size());
+    }
+
+    void FilterStopPlaying(CNetPacket* pPacket, const UnpackedPacket& pkt)
+    {
+        if (!Config::GetFamilyShareEnabled() || pkt.body.empty()) return;
+        const Config::FamilyShareSettings settings = Config::GetFamilyShareSettings();
+        if (settings.appIds.empty()) return;
+
+        CMsgClientSharedLibraryStopPlaying msg;
+        if (!msg.ParseFromArray(pkt.body.data(), static_cast<int>(pkt.body.size()))) return;
+
+        bool changed = false;
+        std::string removed;
+        for (int i = msg.stop_apps_size() - 1; i >= 0; --i) {
+            if (!msg.stop_apps(i).has_app_id()) continue;
+            const uint32_t appId = msg.stop_apps(i).app_id();
+            bool matched = false;
+            for (uint32_t target : settings.appIds) {
+                if (target == appId) { matched = true; break; }
+            }
+            if (!matched) continue;
+            if (!removed.empty()) removed += ", ";
+            removed += std::to_string(appId);
+            msg.mutable_stop_apps()->DeleteSubrange(i, 1);
+            changed = true;
+        }
+        if (!changed) return;
+
+        // Clear countdown when stop_apps becomes empty, otherwise Steam still enforces the timer.
+        if (msg.stop_apps_size() == 0) msg.clear_seconds_left();
+
+        if (CommitRecvPacket(pPacket, pkt, nullptr, &msg)) {
+            LOG_NETPACKET_INFO("FamilySharing: StopPlaying filtered [{}], {} entries left",
+                               removed, msg.stop_apps_size());
+        } else {
+            LOG_NETPACKET_WARN("FamilySharing: failed to encode filtered StopPlaying");
+        }
+    }
+
+    void FilterRunningApps(CNetPacket* pPacket, const UnpackedPacket& pkt)
+    {
+        if (!Config::GetFamilyShareEnabled() || pkt.body.empty()) return;
+        const Config::FamilyShareSettings settings = Config::GetFamilyShareSettings();
+        if (settings.appIds.empty()) return;
+
+        CFamilyGroupsClient_NotifyRunningApps_Notification notify;
+        if (!notify.ParseFromArray(pkt.body.data(), static_cast<int>(pkt.body.size()))) return;
+
+        bool changed = false;
+        std::string cleared;
+        for (auto& app : *notify.mutable_running_apps()) {
+            if (!app.has_appid()) continue;
+            const uint32_t appId = app.appid();
+            bool target = false;
+            for (uint32_t id : settings.appIds) {
+                if (id == appId) { target = true; break; }
+            }
+            if (!target) continue;
+            if (!app.is_locked() && app.playing_members_size() == 0) continue;
+            if (!cleared.empty()) cleared += ", ";
+            cleared += std::to_string(appId);
+            app.set_is_locked(false);
+            app.clear_playing_members();
+            changed = true;
+        }
+        if (!changed) return;
+
+        if (CommitRecvPacket(pPacket, pkt, nullptr, &notify)) {
+            LOG_NETPACKET_INFO("FamilySharing: NotifyRunningApps cleared lock [{}]", cleared);
+        } else {
+            LOG_NETPACKET_WARN("FamilySharing: failed to encode filtered NotifyRunningApps");
+        }
     }
 
 } // namespace Hooks_NetPacket_FamilySharing
@@ -2413,6 +2487,63 @@ namespace Hooks_NetPacket_OnlineFix {
         return true;
     }
 
+    // Strips manually configured [family_share] plain AppIDs from outbound
+    // CMsgClientGamesPlayed reports. Sends the packet even when games_played
+    // becomes empty so Steam does not retain the previous running-game state.
+    void FilterFamilyShare(const UnpackedPacket& origPkt,
+                           std::span<uint8>& ioFrame,
+                           bool& ioReplaced,
+                           const char* where)
+    {
+        if (!Config::GetFamilyShareEnabled()) return;
+        const Config::FamilyShareSettings settings = Config::GetFamilyShareSettings();
+        if (settings.appIds.empty()) return;
+
+        std::optional<UnpackedPacket> unpacked;
+        const UnpackedPacket* pPkt = &origPkt;
+        if (ioReplaced && !ioFrame.empty()) {
+            unpacked = UnpackRaw(ioFrame.data(), static_cast<uint32>(ioFrame.size()));
+            if (!unpacked) return;
+            pPkt = &(*unpacked);
+        }
+        if (pPkt->body.empty()) return;
+
+        CMsgClientGamesPlayed msg;
+        if (!msg.ParseFromArray(pPkt->body.data(), static_cast<int>(pPkt->body.size()))) return;
+
+        const int before = msg.games_played_size();
+        std::string removed;
+        bool changed = false;
+        for (int i = msg.games_played_size() - 1; i >= 0; --i) {
+            const auto& game = msg.games_played(i);
+            const uint64_t id = game.game_id();
+            // Low 24 bits hold the AppID and upper type bits are 0 for plain Steam apps.
+            if (!game.has_game_id() || (id >> 24) != 0) continue;
+            const uint32_t appId = static_cast<uint32_t>(id);
+            bool matched = false;
+            for (uint32_t target : settings.appIds) {
+                if (target == appId) { matched = true; break; }
+            }
+            if (!matched) continue;
+            if (!removed.empty()) removed += ", ";
+            removed += std::to_string(appId);
+            msg.mutable_games_played()->DeleteSubrange(i, 1);
+            changed = true;
+        }
+        if (!changed) return;
+
+        std::span<uint8> newFrame;
+        if (!CommitSendPacket(*pPkt, msg, newFrame)) {
+            LOG_NETPACKET_WARN("FamilyShare: failed to encode filtered body, keeping original");
+            return;
+        }
+
+        ioFrame = newFrame;
+        ioReplaced = true;
+        LOG_NETPACKET_INFO("FamilyShare: {} games_played {} -> {} removed [{}]",
+                           where, before, msg.games_played_size(), removed);
+    }
+
 } // namespace Hooks_NetPacket_OnlineFix
 
 
@@ -2941,6 +3072,7 @@ namespace {
         case k_EMsgClientGamesPlayed:                 // 742
         case k_EMsgClientGamesPlayedWithDataBlob:     // 5410
             outReplaced = Hooks_NetPacket_OnlineFix::HandleSend(pkt, outFrame);
+            Hooks_NetPacket_OnlineFix::FilterFamilyShare(pkt, outFrame, outReplaced, "send");
             return;
 
         case k_EMsgClientRichPresenceUpload:           // 7501
@@ -2993,6 +3125,7 @@ namespace {
 
         case HASH_JOB_NotifyRunningApps:
             Hooks_NetPacket_FamilySharing::LogRunningApps(pkt.body.data(), static_cast<uint32>(pkt.body.size()));
+            Hooks_NetPacket_FamilySharing::FilterRunningApps(pPacket, pkt);
             return;
 
         case HASH_JOB_GetUserStats:
@@ -3122,6 +3255,7 @@ namespace {
 
         case k_EMsgClientSharedLibraryStopPlaying:     // 9406
             Hooks_NetPacket_FamilySharing::LogStopPlaying(pkt.body.data(), static_cast<uint32>(pkt.body.size()));
+            Hooks_NetPacket_FamilySharing::FilterStopPlaying(pPacket, pkt);
             return;
 
         case k_EMsgClientPersonaState:                 // 766

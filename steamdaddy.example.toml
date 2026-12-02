@@ -98,6 +98,19 @@ enable_api = true
 # fake license. Games you own yourself are never affected. Restart Steam after changing.
 concurrent_bypass = false
 
+[family_share]
+# Experimental concurrent play filter for Steam Family Sharing (disabled by default).
+# When enabled, manually listed AppIDs are stripped from outbound running-game
+# reports so Steam does not establish a conflicting family-sharing lease, and
+# inbound lock/stop-playing notifications for those AppIDs are filtered out.
+# Only applies to manually listed plain AppIDs (empty list behaves as disabled),
+# hot-reloads immediately, and only works for games the account actually has
+# family-sharing access to.
+# Side effects: friends will not see you playing these games, and invites/playtime
+# tracking may not match.
+# enabled = true
+# appids = [1234567, 7654321]
+
 # Additional Lua config directories (optional).
 # Files are loaded after the default <Steam>/config/stplug-in folder.
 # The default folder is always loaded last so user files take priority.

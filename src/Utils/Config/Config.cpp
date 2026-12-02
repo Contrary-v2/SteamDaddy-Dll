@@ -30,6 +30,7 @@ namespace {
         bool statsEnableApi = true;
         std::vector<InjectDll> injectDlls;
         CloudSettings cloud;
+        FamilyShareSettings familyShare;
         bool manifestLockOwnedGames = false;
         bool manifestAutoSyncOnUpdate = true;
         bool familySharingConcurrentBypass = false;
@@ -51,6 +52,8 @@ namespace {
     std::vector<InjectDll> injectDlls;
     bool cloudEnabled = false;
     std::string cloudLibrary;
+    bool familyShareEnabled = false;
+    std::vector<uint32_t> familyShareAppIds;
     bool manifestLockOwnedGames = false;
     bool manifestAutoSyncOnUpdate = true;
     bool familySharingConcurrentBypass = false;
@@ -105,6 +108,8 @@ namespace {
         injectDlls             = snapshot.injectDlls;
         cloudEnabled           = snapshot.cloud.enabled;
         cloudLibrary           = snapshot.cloud.library;
+        familyShareEnabled     = snapshot.familyShare.enabled;
+        familyShareAppIds      = snapshot.familyShare.appIds;
         manifestLockOwnedGames = snapshot.manifestLockOwnedGames;
         manifestAutoSyncOnUpdate = snapshot.manifestAutoSyncOnUpdate;
         familySharingConcurrentBypass = snapshot.familySharingConcurrentBypass;
@@ -255,6 +260,24 @@ namespace {
             if (auto fs = tbl["family_sharing"].as_table()) {
                 if (auto val = (*fs)["concurrent_bypass"].value<bool>()) {
                     snapshot.familySharingConcurrentBypass = *val;
+                }
+            }
+
+            // [family_share]
+            if (auto family = tbl["family_share"].as_table()) {
+                if (auto val = (*family)["enabled"].value<bool>()) {
+                    snapshot.familyShare.enabled = *val;
+                }
+                snapshot.familyShare.appIds.clear();
+                if (auto arr = (*family)["appids"].as_array()) {
+                    for (auto&& node : *arr) {
+                        const auto id = node.value<int64_t>();
+                        if (!id || *id <= 0 || *id > 0xFFFFFF || *id == 480) {
+                            LOG_WARN("Ignoring family_share appid outside the plain AppID range");
+                            continue;
+                        }
+                        snapshot.familyShare.appIds.push_back(static_cast<uint32_t>(*id));
+                    }
                 }
             }
 
@@ -445,6 +468,19 @@ namespace {
             cloudEnabled,
             cloudLibrary,
         };
+    }
+
+    FamilyShareSettings GetFamilyShareSettings() {
+        std::shared_lock lock(g_mutex);
+        return {
+            familyShareEnabled,
+            familyShareAppIds,
+        };
+    }
+
+    bool GetFamilyShareEnabled() {
+        std::shared_lock lock(g_mutex);
+        return familyShareEnabled;
     }
 
     std::vector<InjectDll> GetInjectDlls() {

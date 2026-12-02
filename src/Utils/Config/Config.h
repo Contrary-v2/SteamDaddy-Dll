@@ -32,6 +32,14 @@ namespace Config {
         std::string library;
     };
 
+    // Experimental Family Sharing concurrent-play packet filter (disabled by default).
+    // Strips manually listed plain AppIDs from outbound games-played reports and
+    // ignores inbound lock / stop-playing notifications for those AppIDs.
+    struct FamilyShareSettings {
+        bool enabled = false;
+        std::vector<uint32_t> appIds;
+    };
+
     struct LoadResult {
         bool applied = false;
         bool luaPathsChanged = false;
@@ -46,6 +54,8 @@ namespace Config {
     [[nodiscard]] std::string GetRemoteUrlTemplate();
     [[nodiscard]] std::string GetRemoteOrder();
     [[nodiscard]] CloudSettings GetCloudSettings();
+    [[nodiscard]] FamilyShareSettings GetFamilyShareSettings();
+    [[nodiscard]] bool GetFamilyShareEnabled();
     [[nodiscard]] bool GetStatsEnableApi();
     // [family_sharing] concurrent_bypass: Lua-listed family-shared games are treated as
     // fake-licensed and reported to Steam under a placeholder appid, so the lender and
