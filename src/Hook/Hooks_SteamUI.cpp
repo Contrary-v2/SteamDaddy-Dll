@@ -788,8 +788,10 @@ namespace
         return oFillInAppOverview(pThis, pAppOverview, pApp);
     }
 
-    // A full rebuild never lists removed_appid for apps still in the map
-    // so re-assert our set after the snapshot is built.
+    // A full rebuild never lists removed_appid for apps still in the map,
+    // so append our removed set once and clear it immediately; subsequent
+    // rebuilds naturally exclude those apps because their OwnershipFlags are None.
+    // Leaving g_removedAppIds populated causes Steam UI to drop newly added Lua apps.
     HOOK_FUNC(BuildCompleteAppOverviewChange, void, void *pController,
               CAppOverview_Change *pChange, void *optionalCallbackSlot)
     {
@@ -805,6 +807,8 @@ namespace
             }
             LOG_STEAMUI_DEBUG("BuildCompleteAppOverviewChange: appended {} removed_appid entries",
                               g_removedAppIds->size());
+            g_removedAppIds->clear();
+            g_hasRemovedAppIds.store(false, std::memory_order_release);
         }
     }
 
@@ -844,6 +848,12 @@ namespace
 
                 for (AppId_t appId : drainingAdditions)
                 {
+                    if (!LuaConfig::HasDepot(appId, false))
+                    {
+                        LOG_STEAMUI_DEBUG("RunFrame: appId {} no longer configured, skipping addition", appId);
+                        continue;
+                    }
+
                     if (CSteamApp *pApp = oGetAppByID(g_pController, appId, false))
                     {
                         const AppOwnershipCategory category = ClassifyAppOwnership(pApp, activeId);
@@ -890,10 +900,10 @@ namespace
                                 parentsToNotify.insert(pApp->ParentAppID);
                             }
                         }
-
-                        LOG_STEAMUI_TRACE("RunFrame: restoring added appId {}", appId);
-                        oMarkAppChange(g_pAppChangeSource, appId, EAppChangeFlags::AppInfoOrConfig);
                     }
+
+                    LOG_STEAMUI_TRACE("RunFrame: notifying added appId {}", appId);
+                    oMarkAppChange(g_pAppChangeSource, appId, EAppChangeFlags::AddedOrCreated);
                 }
 
                 LOG_STEAMUI_DEBUG("RunFrame: restored {} pending Lua additions to SteamUI", drainingAdditions.size());
@@ -1032,6 +1042,7 @@ namespace Hooks_SteamUI
 
     void Uninstall()
     {
+        Hooks_Misc::SetActiveAccountID(0);
         Hooks_Package::SetLicenseChangeObserver(nullptr);
         g_installedScannerPool->Stop();
         g_autoSyncWorkerPool->Stop();

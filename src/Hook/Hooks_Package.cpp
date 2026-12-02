@@ -150,9 +150,13 @@ namespace {
 
     [[nodiscard]] bool AppendUniqueAppIdsToPackage(PackageInfo* pPkg,
                                                    std::span<const AppId_t> candidateIds,
-                                                   uint32_t* outAddedCount = nullptr) {
+                                                   uint32_t* outAddedCount = nullptr,
+                                                   std::vector<AppId_t>* outAddedIds = nullptr) {
         if (outAddedCount) {
             *outAddedCount = 0;
+        }
+        if (outAddedIds) {
+            outAddedIds->clear();
         }
         if (!pPkg || candidateIds.empty()) {
             return true;
@@ -195,6 +199,9 @@ namespace {
         if (outAddedCount) {
             *outAddedCount = numToAdd;
         }
+        if (outAddedIds) {
+            *outAddedIds = std::move(toAdd);
+        }
         return true;
     }
 
@@ -204,6 +211,7 @@ namespace {
             return false;
         }
 
+        std::vector<AppId_t> addedIds;
         {
             std::lock_guard lock(g_packageInfoMutex);
             if (g_licenseInitialized.load(std::memory_order_relaxed)) {
@@ -221,7 +229,7 @@ namespace {
             if (!appIds.empty()) {
                 const uint32 oldAppSize = pPkg->AppIdVec.m_Memory.m_pMemory ? pPkg->AppIdVec.m_Size : 0u;
                 uint32 addedAppCount = 0;
-                if (!AppendUniqueAppIdsToPackage(pPkg, appIds, &addedAppCount)) {
+                if (!AppendUniqueAppIdsToPackage(pPkg, appIds, &addedAppCount, &addedIds)) {
                     LOG_PACKAGE_WARN("InitFakeLicense(PackageId={}): failed to grow AppId vector", kInjectedPackageId);
                     return false;
                 }
@@ -233,6 +241,12 @@ namespace {
             g_pInjectedPackageInfo.store(pPkg, std::memory_order_release);
             g_licenseInitialized.store(true, std::memory_order_release);
             g_licenseRefreshPending.store(true, std::memory_order_release);
+        }
+
+        if (!addedIds.empty()) {
+            if (auto observer = g_licenseChangeObserver.load(std::memory_order_acquire)) {
+                observer(addedIds, {});
+            }
         }
 
         TryProcessPendingLicenseRefresh();
