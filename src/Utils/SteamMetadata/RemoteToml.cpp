@@ -6,10 +6,19 @@
 #include "Utils/Logging/Log.h"
 #include "Utils/SteamMetadata/SteamDiagnostics.h"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <string_view>
+#include <thread>
 #include <vector>
 #include <toml++/toml.hpp>
 
@@ -173,6 +182,130 @@ namespace {
         }
     }
 
+    // Hard-bounded WinHTTP request wrapper so stalled TCP/TLS connections cannot
+    // block the InitThread startup sequence indefinitely.
+    static OSTPlatform::Http::Result ExecuteWithDeadline(const char* url, uint32_t budgetMs)
+    {
+        struct State {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool done = false;
+            OSTPlatform::Http::Result result;
+        };
+
+        auto state = std::make_shared<State>();
+        const std::string urlCopy = url ? url : "";
+
+        std::thread worker([state, urlCopy] {
+            auto r = OSTPlatform::Http::Execute(L"GET", urlCopy.c_str(), nullptr, 0, nullptr);
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->result = std::move(r);
+                state->done = true;
+            }
+            state->cv.notify_all();
+        });
+
+        {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            if (state->cv.wait_for(lock, std::chrono::milliseconds(budgetMs),
+                                   [&] { return state->done; })) {
+                lock.unlock();
+                worker.join();
+                return state->result;
+            }
+        }
+
+        LOG_WARN("RemoteToml: request exceeded {}ms deadline, abandoning URL {}", budgetMs, urlCopy);
+        worker.detach();
+        return OSTPlatform::Http::Result{};
+    }
+
+    // Out-of-process fallback using Windows built-in System32\curl.exe (Win10 1803+)
+    // for environments where WinHTTP TLS/connection setup stalls.
+    static bool FetchWithCurl(const std::string& url,
+                              const std::filesystem::path& outPath,
+                              std::string& body)
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::remove(outPath, ec);
+
+        struct Cleanup {
+            std::filesystem::path path;
+            ~Cleanup() {
+                std::error_code cleanupEc;
+                std::filesystem::remove(path, cleanupEc);
+            }
+        } cleanup{outPath};
+
+        wchar_t sysDir[MAX_PATH] = {};
+        const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+        if (sysLen == 0 || sysLen >= MAX_PATH) {
+            LOG_WARN("RemoteToml: GetSystemDirectoryW failed (error={})", GetLastError());
+            return false;
+        }
+        std::wstring curlExe(sysDir, sysLen);
+        curlExe += L"\\curl.exe";
+        if (GetFileAttributesW(curlExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            LOG_WARN("RemoteToml: curl.exe not present in system directory, fallback unavailable");
+            return false;
+        }
+
+        std::wstring cmd = L"\"" + curlExe + L"\" -sS -L --max-time 10 -o \"";
+        cmd += outPath.wstring();
+        cmd += L"\" \"";
+        cmd += OSTPlatform::Encoding::Utf8ToWide(url);
+        cmd += L"\"";
+
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(L'\0');
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            LOG_WARN("RemoteToml: curl fallback failed to start (error={})", GetLastError());
+            return false;
+        }
+
+        if (WaitForSingleObject(pi.hProcess, 12000) != WAIT_OBJECT_0) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            LOG_WARN("RemoteToml: curl fallback timed out {}", url);
+            return false;
+        }
+
+        DWORD exitCode = 1;
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+
+        if (exitCode != 0) {
+            LOG_WARN("RemoteToml: curl fallback exited {} ({})", exitCode, url);
+            return false;
+        }
+
+        {
+            std::ifstream ifs(outPath, std::ios::binary);
+            if (ifs) {
+                body.assign((std::istreambuf_iterator<char>(ifs)),
+                            std::istreambuf_iterator<char>());
+            }
+        }
+        fs::remove(outPath, ec);
+        if (body.empty()) {
+            LOG_WARN("RemoteToml: curl fallback produced empty body ({})", url);
+            return false;
+        }
+        return true;
+    }
+
     std::filesystem::path GetCacheFilePath(const Request& request, const std::string& sha256)
     {
         using OSTPlatform::Encoding::PathFromUtf8;
@@ -255,6 +388,7 @@ Result Fetch(const Request& request)
     OSTPlatform::Http::Result http;
     std::string lastUrl;
     size_t notFoundCount = 0;
+    bool gotValidToml = false;
 
     for (size_t i = 0; i < urlTemplates.size(); ++i) {
         if (std::chrono::steady_clock::now() - crawlStart > kMirrorCrawlTimeout) {
@@ -268,22 +402,35 @@ Result Fetch(const Request& request)
         LOG_INFO("RemoteToml({}/{}): downloading {}",
                  request.channel, request.component, lastUrl);
 
-        http = OSTPlatform::Http::Execute(L"GET", lastUrl.c_str(), nullptr, 0, nullptr);
-
-        const bool is404 = http.ok && http.status == 404;
-        const bool gotBody = http.ok && http.status == 200 && !http.body.empty();
-        if (!gotBody && !is404) {
-            LOG_INFO("RemoteToml({}/{}): transport failed ({} ok={} HTTP={}), retrying once",
-                     request.channel, request.component, lastUrl, http.ok, http.status);
-            http = OSTPlatform::Http::Execute(L"GET", lastUrl.c_str(), nullptr, 0, nullptr);
-        }
+        constexpr uint32_t kRequestBudgetMs = 5000;
+        http = ExecuteWithDeadline(lastUrl.c_str(), kRequestBudgetMs);
 
         if (http.ok && http.status == 200 && !http.body.empty()) {
             std::string tomlErr;
             if (ValidateTomlContent(http.body, &tomlErr)) {
+                gotValidToml = true;
                 break;
-            } else {
-                LOG_WARN("RemoteToml({}/{}): mirror returned invalid TOML: {} ({})",
+            }
+            LOG_WARN("RemoteToml({}/{}): mirror returned invalid TOML: {} ({})",
+                     request.channel, request.component, lastUrl, tomlErr);
+        }
+
+        if (!(http.ok && http.status == 404)) {
+            fs::path tmpOut = cachePath;
+            tmpOut += ".curl";
+            std::string curlBody;
+            LOG_INFO("RemoteToml({}/{}): trying curl fallback {}",
+                     request.channel, request.component, lastUrl);
+            if (FetchWithCurl(lastUrl, tmpOut, curlBody)) {
+                std::string tomlErr;
+                if (ValidateTomlContent(curlBody, &tomlErr)) {
+                    http.body = std::move(curlBody);
+                    http.status = 200;
+                    http.ok = true;
+                    gotValidToml = true;
+                    break;
+                }
+                LOG_WARN("RemoteToml({}/{}): curl fallback returned invalid TOML: {} ({})",
                          request.channel, request.component, lastUrl, tomlErr);
             }
         }
@@ -301,7 +448,7 @@ Result Fetch(const Request& request)
     }
 
     // 4. Remote OK -> write cache atomically via .tmp, return body
-    if (http.ok && http.status == 200 && !http.body.empty()) {
+    if (gotValidToml && http.ok && http.status == 200 && !http.body.empty()) {
         fs::path tmpPath = cachePath;
         tmpPath += ".tmp";
         std::error_code writeEc;

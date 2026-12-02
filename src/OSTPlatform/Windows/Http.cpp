@@ -29,6 +29,22 @@ struct ParsedUrl {
     bool valid = false;
 };
 
+// Returns true only if the Windows user proxy toggle (ProxyEnable) is enabled.
+// WinHttpGetIEProxyConfigForCurrentUser / WINHTTP_ACCESS_TYPE_DEFAULT_PROXY can still
+// pick up stale ProxyServer entries left behind when a VPN/proxy client exits,
+// causing WinHTTP requests to stall against a dead local port.
+bool SystemProxyEnabled() {
+    DWORD enabled = 0;
+    DWORD size = sizeof(enabled);
+    const LSTATUS status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        L"ProxyEnable",
+        RRF_RT_REG_DWORD, nullptr, &enabled, &size);
+    if (status != ERROR_SUCCESS || size != sizeof(enabled)) return false;
+    return enabled != 0;
+}
+
 ParsedUrl ParseUrl(std::string_view url) {
     ParsedUrl out;
     if (url.empty()) return out;
@@ -84,22 +100,30 @@ Result Execute(const wchar_t* method,
 
     auto t0 = std::chrono::steady_clock::now();
 
-    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ieProxy{};
-    const BOOL hasIeProxy = WinHttpGetIEProxyConfigForCurrentUser(&ieProxy);
+    const bool useSystemProxy = SystemProxyEnabled();
+    OSTP_LOG_DEBUG("{} - proxy mode: {}", url ? url : "", useSystemProxy ? "system" : "direct");
 
-    std::unique_ptr<WCHAR, GlobalFreeDeleter> autoProxy(hasIeProxy ? ieProxy.lpszProxy : nullptr);
-    std::unique_ptr<WCHAR, GlobalFreeDeleter> autoBypass(hasIeProxy ? ieProxy.lpszProxyBypass : nullptr);
-    std::unique_ptr<WCHAR, GlobalFreeDeleter> autoConfigUrl(hasIeProxy ? ieProxy.lpszAutoConfigUrl : nullptr);
-
-    DWORD accessType = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
+    DWORD accessType = WINHTTP_ACCESS_TYPE_NO_PROXY;
     const WCHAR* proxyName = WINHTTP_NO_PROXY_NAME;
     const WCHAR* proxyBypass = WINHTTP_NO_PROXY_BYPASS;
 
-    if (autoProxy && autoProxy.get()[0] != L'\0') {
-        accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
-        proxyName = autoProxy.get();
-        if (autoBypass && autoBypass.get()[0] != L'\0') {
-            proxyBypass = autoBypass.get();
+    std::unique_ptr<WCHAR, GlobalFreeDeleter> autoProxy;
+    std::unique_ptr<WCHAR, GlobalFreeDeleter> autoBypass;
+    std::unique_ptr<WCHAR, GlobalFreeDeleter> autoConfigUrl;
+    if (useSystemProxy) {
+        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ieProxy{};
+        if (WinHttpGetIEProxyConfigForCurrentUser(&ieProxy)) {
+            autoProxy.reset(ieProxy.lpszProxy);
+            autoBypass.reset(ieProxy.lpszProxyBypass);
+            autoConfigUrl.reset(ieProxy.lpszAutoConfigUrl);
+        }
+        accessType = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
+        if (autoProxy && autoProxy.get()[0] != L'\0') {
+            accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+            proxyName = autoProxy.get();
+            if (autoBypass && autoBypass.get()[0] != L'\0') {
+                proxyBypass = autoBypass.get();
+            }
         }
     }
 
